@@ -48,27 +48,50 @@ def _refresh_all_version_stamps() -> None:
         if skill_dst.exists():
             vf.write_text(__version__, encoding="utf-8")
 
-_SETTINGS_HOOK = {
-    # Claude Code v2.1.117+ removed dedicated Grep/Glob tools; searches now go through Bash.
-    # We match on Bash and inspect the command string to avoid firing on every shell call.
-    "matcher": "Bash",
-    "hooks": [
-        {
-            "type": "command",
-            "command": (
-                "CMD=$(python3 -c \""
-                "import json,sys; d=json.load(sys.stdin); "
-                "print(d.get('tool_input',d).get('command',''))\" 2>/dev/null || true); "
-                "case \"$CMD\" in "
-                r"*grep*|*rg\ *|*ripgrep*|*find\ *|*fd\ *|*ack\ *|*ag\ *) "
-                "  [ -f graphify-out/graph.json ] && "
-                r"""  echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"graphify: Knowledge graph exists. Read graphify-out/GRAPH_REPORT.md for god nodes and community structure before searching raw files."}}' """
-                "  || true ;; "
-                "esac"
-            ),
-        }
-    ],
-}
+def _shell_python_expr() -> str:
+    """Return a sh-quoted reference to a working Python interpreter.
+
+    On Windows the hook executor (Git Bash via Claude Code) may inherit a PATH
+    where `python`/`python3` resolve to the Microsoft Store launcher shim that
+    exits non-zero. Baking in `sys.executable` at install time guarantees the
+    hook can locate a real Python regardless of subshell PATH quirks.
+    """
+    exe = sys.executable or "python3"
+    if os.name == "nt":
+        # POSIX sh interprets backslashes; use forward slashes for cross-shell safety.
+        exe = exe.replace("\\", "/")
+    # Single-quote for sh, escaping any embedded single quotes.
+    return "'" + exe.replace("'", "'\\''") + "'"
+
+
+def _settings_hook() -> dict:
+    """Build the PreToolUse hook entry with a portable Python invocation."""
+    py = _shell_python_expr()
+    return {
+        # Claude Code v2.1.117+ removed dedicated Grep/Glob tools; searches now go through Bash.
+        # We match on Bash and inspect the command string to avoid firing on every shell call.
+        "matcher": "Bash",
+        "hooks": [
+            {
+                "type": "command",
+                "command": (
+                    f"CMD=$({py} -c \""
+                    "import json,sys; d=json.load(sys.stdin); "
+                    "print(d.get('tool_input',d).get('command',''))\" 2>/dev/null || true); "
+                    "case \"$CMD\" in "
+                    r"*grep*|*rg\ *|*ripgrep*|*find\ *|*fd\ *|*ack\ *|*ag\ *) "
+                    "  [ -f graphify-out/graph.json ] && "
+                    r"""  echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"graphify: Knowledge graph exists. Read graphify-out/GRAPH_REPORT.md for god nodes and community structure before searching raw files."}}' """
+                    "  || true ;; "
+                    "esac"
+                ),
+            }
+        ],
+    }
+
+
+# Backwards-compatible alias for any external callers that imported the constant.
+_SETTINGS_HOOK = _settings_hook()
 
 _SKILL_REGISTRATION = (
     "\n# graphify\n"
@@ -924,22 +947,23 @@ def _agents_uninstall(project_dir: Path, platform: str = "") -> None:
 
 
 def claude_install(project_dir: Path | None = None) -> None:
-    """Write the graphify section to the local CLAUDE.md."""
+    """Write the graphify section to the local CLAUDE.md and (re)register the hook."""
     target = (project_dir or Path(".")) / "CLAUDE.md"
 
     if target.exists():
         content = target.read_text(encoding="utf-8")
         if _CLAUDE_MD_MARKER in content:
             print("graphify already configured in CLAUDE.md")
-            return
-        new_content = content.rstrip() + "\n\n" + _CLAUDE_MD_SECTION
+        else:
+            target.write_text(content.rstrip() + "\n\n" + _CLAUDE_MD_SECTION, encoding="utf-8")
+            print(f"graphify section written to {target.resolve()}")
     else:
-        new_content = _CLAUDE_MD_SECTION
+        target.write_text(_CLAUDE_MD_SECTION, encoding="utf-8")
+        print(f"graphify section written to {target.resolve()}")
 
-    target.write_text(new_content, encoding="utf-8")
-    print(f"graphify section written to {target.resolve()}")
-
-    # Also write Claude Code PreToolUse hook to .claude/settings.json
+    # Always (re)write the Claude Code PreToolUse hook — it's idempotent, and
+    # this lets `graphify claude install` repair stale hook entries after
+    # version upgrades or Python relocations without requiring an uninstall.
     _install_claude_hook(project_dir or Path("."))
 
     print()
@@ -964,7 +988,7 @@ def _install_claude_hook(project_dir: Path) -> None:
     pre_tool = hooks.setdefault("PreToolUse", [])
 
     hooks["PreToolUse"] = [h for h in pre_tool if not (h.get("matcher") in ("Glob|Grep", "Bash") and "graphify" in str(h))]
-    hooks["PreToolUse"].append(_SETTINGS_HOOK)
+    hooks["PreToolUse"].append(_settings_hook())
     settings_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     print(f"  .claude/settings.json  ->  PreToolUse hook registered")
 
