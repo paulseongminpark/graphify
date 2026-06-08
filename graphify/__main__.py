@@ -345,56 +345,87 @@ def _print_project_git_add_hint(paths: list[Path]) -> None:
     print("Project-scoped install. Add to version control:")
     print(f"  git add {' '.join(unique)}")
 
-_SETTINGS_HOOK = {
-    # Claude Code v2.1.117+ removed dedicated Grep/Glob tools; searches now go through Bash.
-    # We match on Bash and inspect the command string to avoid firing on every shell call.
-    "matcher": "Bash",
-    "hooks": [
-        {
-            "type": "command",
-            "command": (
-                "CMD=$(python3 -c \""
-                "import json,sys; d=json.load(sys.stdin); "
-                "print(d.get('tool_input',d).get('command',''))\" 2>/dev/null || true); "
-                "case \"$CMD\" in "
-                r"*grep*|*rg\ *|*ripgrep*|*find\ *|*fd\ *|*ack\ *|*ag\ *) "
-                "  [ -f graphify-out/graph.json ] && "
-                r"""  echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"graphify: knowledge graph at graphify-out/. For focused questions, run `graphify query \"<question>\"` (scoped subgraph, usually much smaller than GRAPH_REPORT.md) instead of grepping raw files. Read GRAPH_REPORT.md only for broad architecture context."}}' """
-                "  || true ;; "
-                "esac"
-            ),
-        }
-    ],
-}
+def _shell_python_expr() -> str:
+    """Return an sh-quoted reference to a working Python interpreter.
 
-_READ_SETTINGS_HOOK = {
-    # The Bash hook above never sees a file read through the native Read tool or a
-    # Glob, which is the most common way an agent skips the graph: answering a
-    # codebase question by Read-ing many source files one by one (issue #1114).
-    # Match Read|Glob, inspect the target path, and nudge (never block) only for a
-    # source/doc file outside graphify-out/ when a graph exists. The parser is
-    # python3 (already a graphify dependency), the shell is POSIX, and every branch
-    # fails open, so a legitimate read always goes through. Reading the graph's own
-    # report under graphify-out/ is suppressed so it never starts a feedback loop.
-    "matcher": "Read|Glob",
-    "hooks": [
-        {
-            "type": "command",
-            "command": (
-                "HIT=$(python3 -c \""
-                "import json,sys;"
-                "d=json.load(sys.stdin);"
-                "t=d.get('tool_input',d);"
-                "s=(str(t.get('file_path') or '')+' '+str(t.get('pattern') or '')+' '+str(t.get('path') or '')).lower().replace(chr(92),'/');"
-                "exts=('.py','.js','.ts','.tsx','.jsx','.go','.rs','.java','.rb','.c','.h','.cpp','.hpp','.cc','.cs','.kt','.swift','.php','.scala','.lua','.sh','.md','.rst','.txt','.mdx');"
-                "sys.stdout.write('1' if 'graphify-out/' not in s and any(e in s for e in exts) else '')\" 2>/dev/null || true); "
-                "if [ \"$HIT\" = 1 ] && [ -f graphify-out/graph.json ]; then "
-                r"""echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"graphify: knowledge graph at graphify-out/. For codebase questions, run `graphify query \"<question>\"` (scoped subgraph, usually much smaller than reading files one by one), `graphify explain \"<concept>\"`, or `graphify path \"<A>\" \"<B>\"`, instead of reading source files to answer. Read raw files to modify or debug specific code, or when the graph lacks the detail."}}'; """
-                "fi || true"
-            ),
-        }
-    ],
-}
+    On Windows the hook executor (Git Bash via Claude Code) may inherit a PATH
+    where `python`/`python3` resolve to the Microsoft Store launcher shim that
+    exits non-zero. Baking in `sys.executable` at install time guarantees the
+    hook can locate a real Python regardless of subshell PATH quirks.
+    """
+    exe = sys.executable or "python3"
+    if os.name == "nt":
+        # POSIX sh interprets backslashes; use forward slashes for cross-shell safety.
+        exe = exe.replace("\\", "/")
+    # Single-quote for sh, escaping any embedded single quotes.
+    return "'" + exe.replace("'", "'\\''") + "'"
+
+
+def _settings_hook() -> dict:
+    """Build the Bash-search PreToolUse hook with a portable Python invocation."""
+    py = _shell_python_expr()
+    return {
+        # Claude Code v2.1.117+ removed dedicated Grep/Glob tools; searches now go through Bash.
+        # We match on Bash and inspect the command string to avoid firing on every shell call.
+        "matcher": "Bash",
+        "hooks": [
+            {
+                "type": "command",
+                "command": (
+                    f"CMD=$({py} -c \""
+                    "import json,sys; d=json.load(sys.stdin); "
+                    "print(d.get('tool_input',d).get('command',''))\" 2>/dev/null || true); "
+                    "case \"$CMD\" in "
+                    r"*grep*|*rg\ *|*ripgrep*|*find\ *|*fd\ *|*ack\ *|*ag\ *) "
+                    "  [ -f graphify-out/graph.json ] && "
+                    r"""  echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"graphify: knowledge graph at graphify-out/. For focused questions, run `graphify query \"<question>\"` (scoped subgraph, usually much smaller than GRAPH_REPORT.md) instead of grepping raw files. Read GRAPH_REPORT.md only for broad architecture context."}}' """
+                    "  || true ;; "
+                    "esac"
+                ),
+            }
+        ],
+    }
+
+
+# Backwards-compatible alias for any external callers that imported the constant.
+_SETTINGS_HOOK = _settings_hook()
+
+def _read_settings_hook() -> dict:
+    """Build the Read/Glob PreToolUse hook with a portable Python invocation."""
+    py = _shell_python_expr()
+    return {
+        # The Bash hook above never sees a file read through the native Read tool or a
+        # Glob, which is the most common way an agent skips the graph: answering a
+        # codebase question by Read-ing many source files one by one (issue #1114).
+        # Match Read|Glob, inspect the target path, and nudge (never block) only for a
+        # source/doc file outside graphify-out/ when a graph exists. The parser is
+        # python3 (already a graphify dependency), the shell is POSIX, and every branch
+        # fails open, so a legitimate read always goes through. Reading the graph's own
+        # report under graphify-out/ is suppressed so it never starts a feedback loop.
+        "matcher": "Read|Glob",
+        "hooks": [
+            {
+                "type": "command",
+                "command": (
+                    f"HIT=$({py} -c \""
+                    "import json,sys;"
+                    "d=json.load(sys.stdin);"
+                    "t=d.get('tool_input',d);"
+                    "s=(str(t.get('file_path') or '')+' '+str(t.get('pattern') or '')+' '+str(t.get('path') or '')).lower().replace(chr(92),'/');"
+                    "exts=('.py','.js','.ts','.tsx','.jsx','.go','.rs','.java','.rb','.c','.h','.cpp','.hpp','.cc','.cs','.kt','.swift','.php','.scala','.lua','.sh','.md','.rst','.txt','.mdx');"
+                    "sys.stdout.write('1' if 'graphify-out/' not in s and any(e in s for e in exts) else '')\" 2>/dev/null || true); "
+                    "if [ \"$HIT\" = 1 ] && [ -f graphify-out/graph.json ]; then "
+                    r"""echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"graphify: knowledge graph at graphify-out/. For codebase questions, run `graphify query \"<question>\"` (scoped subgraph, usually much smaller than reading files one by one), `graphify explain \"<concept>\"`, or `graphify path \"<A>\" \"<B>\"`, instead of reading source files to answer. Read raw files to modify or debug specific code, or when the graph lacks the detail."}}'; """
+                    "fi || true"
+                ),
+            }
+        ],
+    }
+
+
+# Backwards-compatible alias for any external callers that imported the constant.
+_READ_SETTINGS_HOOK = _read_settings_hook()
+
 
 def _skill_registration(skill_path: str = "~/.claude/skills/graphify/SKILL.md") -> str:
     return (
