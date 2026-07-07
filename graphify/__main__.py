@@ -26,10 +26,11 @@ def install() -> None:
         print("error: skill.md not found in package - reinstall graphify", file=sys.stderr)
         sys.exit(1)
 
-    # Copy skill to ~/.claude/skills/graphify/SKILL.md
+    # Copy skill to ~/.claude/skills/graphify/SKILL.md — baking the real interpreter into its
+    # `python3 -c` snippets (Windows fix: bare python3 is the Store-shim trap; see _bake_python).
     skill_dst = Path.home() / ".claude" / "skills" / "graphify" / "SKILL.md"
     skill_dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(skill_src, skill_dst)
+    skill_dst.write_text(_bake_python(skill_src.read_text(encoding="utf-8")), encoding="utf-8")
     print(f"  skill installed  →  {skill_dst}")
 
     # Register in ~/.claude/CLAUDE.md
@@ -67,6 +68,18 @@ Rules:
 _CLAUDE_MD_MARKER = "## graphify"
 
 
+def _bake_python(text: str) -> str:
+    """Replace bare `python3` invocations with this install's real interpreter (Windows fix).
+
+    On Windows `python3` frequently resolves to the Microsoft Store launcher shim
+    (exits non-zero), so guidance we write for agents must point at sys.executable.
+    """
+    exe = sys.executable
+    if not exe:
+        return text
+    return text.replace("python3 -c", f'"{Path(exe).as_posix()}" -c')
+
+
 def claude_install(project_dir: Path | None = None) -> None:
     """Write the graphify section to the local CLAUDE.md."""
     target = (project_dir or Path(".")) / "CLAUDE.md"
@@ -76,9 +89,9 @@ def claude_install(project_dir: Path | None = None) -> None:
         if _CLAUDE_MD_MARKER in content:
             print("graphify already configured in CLAUDE.md")
             return
-        new_content = content.rstrip() + "\n\n" + _CLAUDE_MD_SECTION
+        new_content = content.rstrip() + "\n\n" + _bake_python(_CLAUDE_MD_SECTION)
     else:
-        new_content = _CLAUDE_MD_SECTION
+        new_content = _bake_python(_CLAUDE_MD_SECTION)
 
     target.write_text(new_content)
     print(f"graphify section written to {target.resolve()}")
@@ -112,9 +125,9 @@ def vscode_install(project_dir: Path | None = None) -> None:
         if _COPILOT_MARKER in content:
             print("graphify already configured in .github/copilot-instructions.md")
             return
-        target.write_text(content.rstrip() + "\n\n" + _COPILOT_INSTRUCTIONS)
+        target.write_text(content.rstrip() + "\n\n" + _bake_python(_COPILOT_INSTRUCTIONS))
     else:
-        target.write_text(_COPILOT_INSTRUCTIONS)
+        target.write_text(_bake_python(_COPILOT_INSTRUCTIONS))
 
     print(f"graphify instructions written to {target}")
     print()

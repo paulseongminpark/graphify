@@ -1,6 +1,7 @@
 # git hook integration - install/uninstall graphify post-commit hook
 from __future__ import annotations
 import subprocess
+import sys
 from pathlib import Path
 
 _HOOK_MARKER = "# graphify-hook"
@@ -43,6 +44,21 @@ except Exception as exc:
     sys.exit(0)
 "
 """
+
+
+def _hook_script() -> str:
+    """Bake this install's real interpreter into the hook (Windows fix).
+
+    On Windows, `python3` inside a Git-Bash hook frequently resolves to the
+    Microsoft Store launcher shim (exits non-zero) or nothing at all, so the
+    hook must invoke the interpreter graphify was installed with. Baking
+    `sys.executable` (POSIX-slashed for bash) at install time guarantees the
+    hook finds a real Python regardless of the subshell's PATH.
+    """
+    exe = sys.executable
+    if not exe:
+        return _HOOK_SCRIPT
+    return _HOOK_SCRIPT.replace('python3 -c "', f'"{Path(exe).as_posix()}" -c "', 1)
 
 
 def _git_root(path: Path) -> Path | None:
@@ -110,10 +126,10 @@ def install(path: Path = Path(".")) -> str:
         if _HOOK_MARKER in content:
             return f"graphify hook already installed at {hook_path}"
         # Append to existing hook
-        hook_path.write_text(content.rstrip() + "\n\n" + _HOOK_SCRIPT)
+        hook_path.write_text(content.rstrip() + "\n\n" + _hook_script())
         return f"graphify hook appended to existing post-commit hook at {hook_path}"
 
-    hook_path.write_text(_HOOK_SCRIPT)
+    hook_path.write_text(_hook_script())
     hook_path.chmod(0o755)
     return f"graphify hook installed at {hook_path}"
 
